@@ -1,0 +1,15 @@
+# Normalize line endings so Godot's LF output never looks like a local change.
+* text=auto eol=lf
+
+# Keep binary assets untouched by any text conversion.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ogg binary
+*.mp3 binary
+*.wav binary
+*.flac binary
+*.ttf binary
+*.otf binary
+*.zip binary

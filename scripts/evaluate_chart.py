@@ -24,6 +24,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import audio_features as features_lib  # noqa: E402
+import beat_tracker  # noqa: E402
 import timbre_grouping  # noqa: E402
 
 CANONICAL_LANES = ["attack", "defend", "jump"]
@@ -169,6 +170,97 @@ def onset_f1(predicted: np.ndarray, reference: np.ndarray, tolerance: float) -> 
     return {"precision": precision, "recall": recall, "f1": f1}
 
 
+def beat_f1(predicted: np.ndarray, reference: np.ndarray, tolerance: float) -> dict:
+    """Beat matching, the same greedy one-to-one rule as onset matching."""
+    return onset_f1(predicted, reference, tolerance)
+
+
+def load_annotations(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read a hand-labelled reference: {"onsets": [...], "beats": [...]}.
+
+    A chart JSON is also accepted, so a previously approved chart can serve as
+    the reference while no separate annotation file exists.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "chart" in data:
+        onsets = [float(note["time"]) for note in data["chart"].get("notes", [])]
+        beats = [float(value) for value in data.get("timing", {}).get("beats", [])]
+    else:
+        onsets = [float(value) for value in data.get("onsets", [])]
+        beats = [float(value) for value in data.get("beats", [])]
+    return np.array(sorted(onsets)), np.array(sorted(beats))
+
+
+def audit_playability(notes: list[dict]) -> list[str]:
+    """Flag charts a human could not physically play.
+
+    Checks are deliberately conservative: same-lane notes closer than the
+    judgement window, holds that run into the next note, and jump pairs closer
+    than the ~0.47 s airtime plus recovery.
+    """
+    issues: list[str] = []
+    per_lane: dict[int, list[dict]] = {}
+    for note in notes:
+        per_lane.setdefault(int(note["lane"]), []).append(note)
+
+    for lane, items in sorted(per_lane.items()):
+        items.sort(key=lambda note: float(note["time"]))
+        for first, second in zip(items, items[1:]):
+            gap = float(second["time"]) - float(first["time"])
+            if gap < 0.12:
+                issues.append(f"lane {lane}: {gap:.3f}s between "
+                              f"{float(first['time']):.2f}s and {float(second['time']):.2f}s")
+            if "duration" in first:
+                end = float(first["time"]) + float(first["duration"])
+                if end > float(second["time"]):
+                    issues.append(f"lane {lane}: hold at {float(first['time']):.2f}s "
+                                  f"overlaps the next note")
+
+    jumps = [float(note["time"]) for note in per_lane.get(2, [])]
+    for first, second in zip(jumps, jumps[1:]):
+        if second - first < 0.90:
+            issues.append(f"jump spacing {second - first:.3f}s at {first:.2f}s "
+                          f"(airtime ~0.47s)")
+    return issues
+
+
+def hold_coverage(notes: list[dict], features) -> dict:
+    """How much of each charted hold stays above half its onset energy.
+
+    This is the sustain-offset check the slides list as future work: a hold
+    whose band energy collapses early is mis-charted, even if its JSON length
+    looks reasonable.
+    """
+    energy = features.bands.sum(axis=1)
+    scale = float(np.percentile(energy, 95)) if energy.size else 0.0
+    if scale <= 0:
+        return {"count": 0}
+    energy = np.clip(energy / scale, 0.0, 1.0)
+
+    covers: list[float] = []
+    for note in notes:
+        if "duration" not in note:
+            continue
+        start = int(np.searchsorted(features.times, float(note["time"])))
+        end = int(np.searchsorted(features.times,
+                                  float(note["time"]) + float(note["duration"])))
+        if end <= start:
+            continue
+        reference = float(np.max(energy[max(0, start - 2):start + 3]))
+        if reference <= 0.0:
+            continue
+        covers.append(float(np.mean(energy[start:end] >= 0.5 * reference)))
+
+    if not covers:
+        return {"count": 0}
+    return {
+        "count": len(covers),
+        "mean": float(np.mean(covers)),
+        "min": float(np.min(covers)),
+        "weak": [round(value, 2) for value in covers if value < 0.6],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate a generated chart.")
     parser.add_argument("--chart", type=Path, default=Path("assets/maps/chart_timbre.json"))
@@ -178,6 +270,11 @@ def main() -> int:
     parser.add_argument("--groups", type=int, default=3)
     parser.add_argument("--components", type=int, default=8)
     parser.add_argument("--tolerance", type=float, default=0.05)
+    parser.add_argument("--beat-tolerance", type=float, default=0.07)
+    parser.add_argument("--annotations", type=Path, default=None,
+                        help="Hand-labelled reference: {onsets, beats} JSON, or a chart JSON.")
+    parser.add_argument("--export-onsets", type=Path, default=None,
+                        help="Write detected onsets/beats as a starting point for labelling.")
     args = parser.parse_args()
 
     chart = load_chart(args.chart)
@@ -204,6 +301,30 @@ def main() -> int:
         lane_counts[int(note["lane"])] += 1
     print("  holds=%d  lane_entropy=%.2f bits (max %.2f)"
           % (holds, entropy(lane_counts), np.log2(3)))
+
+    issues = audit_playability(notes)
+    print("  playability audit:", "PASS" if not issues else "FAIL (%d)" % len(issues))
+    for issue in issues[:6]:
+        print("   -", issue)
+
+    if args.annotations is not None:
+        reference_onsets, reference_beats = load_annotations(args.annotations)
+        predicted_onsets = np.array([float(note["time"]) for note in notes])
+        note_scores = onset_f1(predicted_onsets, reference_onsets, args.tolerance)
+        print("\nreference: %s  (onsets=%d, beats=%d)"
+              % (args.annotations.name, reference_onsets.size, reference_beats.size))
+        if reference_onsets.size:
+            print("  onset F1 (tol %.3fs): P=%.3f R=%.3f F1=%.3f"
+                  % (args.tolerance, note_scores["precision"],
+                     note_scores["recall"], note_scores["f1"]))
+        beat_times = np.array(sorted(float(value) for value in chart["timing"].get("beats", [])))
+        if reference_beats.size and beat_times.size:
+            beat_scores = beat_f1(beat_times, reference_beats, args.beat_tolerance)
+            print("  beat  F1 (tol %.3fs): P=%.3f R=%.3f F1=%.3f"
+                  % (args.beat_tolerance, beat_scores["precision"],
+                     beat_scores["recall"], beat_scores["f1"]))
+    else:
+        print("  no reference annotations - see docs/ANNOTATIONS.md for the format")
 
     if args.reference is not None:
         reference = load_chart(args.reference)
@@ -241,6 +362,26 @@ def main() -> int:
         print("\nlabel stability over %d seed pairs: mean ARI=%.3f (min %.3f, max %.3f)"
               % (stability["pairs"], stability["mean_ari"],
                  stability["min_ari"], stability["max_ari"]))
+
+        if holds:
+            cover = hold_coverage(notes, features)
+            if cover.get("count"):
+                print("hold sustain coverage: mean=%.2f min=%.2f weak=%s"
+                      % (cover["mean"], cover["min"], cover["weak"] or "none"))
+
+        if args.export_onsets is not None:
+            hop = float(features.times[1] - features.times[0])
+            _, beat_frames = beat_tracker.track_beats(features.flux, hop, 80.0, 180.0)
+            beat_times = beat_tracker.beats_to_times(beat_frames, features.times)
+            payload = {
+                "_comment": "auto-detected candidates; correct before treating as ground truth",
+                "onsets": [round(float(item["time"]), 4)
+                           for item in sorted(grouped, key=lambda item: item["time"])],
+                "beats": [round(float(value), 4) for value in beat_times],
+            }
+            args.export_onsets.write_text(json.dumps(payload, indent=2) + "\n",
+                                          encoding="utf-8")
+            print(f"wrote candidate annotations to {args.export_onsets}")
     return 0
 
 

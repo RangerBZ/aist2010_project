@@ -113,7 +113,23 @@ python scripts/evaluate_chart.py --chart assets/maps/chart_timbre.json --audio a
 ```
 
 Reports the same validity rules Godot's loader applies, note/beat density, minimum gaps
-per lane, hold count, lane entropy and onset counts before playability filtering.
+per lane, hold count, lane entropy and onset counts before playability filtering. It also
+runs a **playability audit** (same-lane spacing, holds overlapping the next note, jump
+spacing) and, when audio is supplied, **hold sustain coverage** — the fraction of each hold
+that stays above half its onset energy.
+
+Reference labels are optional but needed for real accuracy numbers:
+
+```powershell
+# export detector output, correct it by hand, then score against it
+python scripts/evaluate_chart.py --chart assets/maps/chart_timbre.json `
+  --audio assets/voxel_30s.ogg --export-onsets annotations/voxel_candidates.json
+python scripts/evaluate_chart.py --chart assets/maps/chart_timbre.json `
+  --annotations annotations/voxel_candidates.json
+```
+
+The format, tolerances and the pitfall (detector output is not ground truth) are documented
+in `docs/ANNOTATIONS.md`.
 
 ## Adding a track
 
